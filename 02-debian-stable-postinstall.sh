@@ -14,14 +14,14 @@
 #    2. Snapper + grub-btrfs (snapshots in the GRUB menu) + Btrfs Assistant GUI
 #    3. Minimal KDE Plasma (+ optional extras)
 #    4. Core utilities + printing
-#    5. Network tools
-#    6. Sync & VPN: Syncthing, Tailscale, Mullvad
+#    5. Network tools + Remmina
+#    6. Sync & VPN: Syncthing, Nextcloud desktop, Tailscale, Mullvad
 #    7. Virtualization: QEMU/KVM/libvirt, OVMF, swtpm, SMB, hugepages
 #    8. GPU passthrough: NVIDIA card -> vfio-pci (auto-detected)
 #    9. Flatpak + Flathub + apps
-#   10. Brave Origin + RealVNC Viewer
+#   10. Brave Origin + Claude Desktop
 #   11. Backup tools
-#   12. UFW firewall (deny in / allow out + KDE Connect, Syncthing, Tailscale, libvirt)
+#   12. UFW firewall (deny in / allow out + KDE Connect, KRdp, Syncthing, Tailscale, libvirt)
 #
 # Intel graphics firmware is installed by the installer; Mesa goes in with KDE
 # (step 3). intel-media-va-driver-non-free (VA-API) is intentionally left out.
@@ -226,6 +226,11 @@ if yesno "Step 3: install minimal KDE Plasma?" y; then
     mesa-vulkan-drivers
     kwalletmanager libpam-kwallet5                 # wallet unlocks at SDDM login (no Brave prompts)
     ksshaskpass openssh-client                     # SSH key passphrase from KDE Wallet
+    kdeconnect                                     # phone integration (ports opened in step 12)
+    plasma-discover packagekit                     # software center
+    plasma-discover-backend-flatpak                # Flathub apps in Discover
+    krdp                                           # RDP server: System Settings -> Remote Desktop (port 3389, opened in step 12)
+    openssl                                        # krdp generates its TLS certificate with it
   )
   apt_install_norec "${KDE_PKGS[@]}"
   sudo systemctl enable sddm.service
@@ -273,13 +278,11 @@ EOF
     && ok "Debian's ssh-agent.socket enabled; key passphrase comes from KDE Wallet" \
     || warn "After logging in to Plasma, check: systemctl --user status ssh-agent.socket"
 
-  if yesno "  Also install the KDE extras (Dolphin plugins, Gwenview, Spectacle, KDE Connect, Discover)?" y; then
+  if yesno "  Also install the KDE extras (Dolphin plugins, Gwenview, Spectacle, Bluetooth, Ark, Kate)?" y; then
     KDE_EXTRAS=(
       dolphin-plugins          # Git/SVN status, mount ISO, etc. in Dolphin
       gwenview                 # image viewer
       kde-spectacle            # screenshots
-      kdeconnect               # phone integration (ports opened in step 12)
-      plasma-discover packagekit plasma-discover-backend-flatpak   # software center
       bluedevil                # Bluetooth
       ark kate                 # archives, text editor
       plasma-systemmonitor
@@ -340,13 +343,18 @@ if yesno "Step 5: install network tools?" y; then
     netcat-openbsd
   )
   apt_install "${NET_PKGS[@]}"
+
+  # Remote support client. No recommends (would pull gnome-keyring, which
+  # clashes with KDE Wallet); the secret plugin saves passwords in KDE Wallet.
+  info "Installing Remmina (RDP/VNC/SSH client)"
+  apt_install_norec remmina remmina-plugin-rdp remmina-plugin-vnc remmina-plugin-secret
   ok "Network tools installed"
 fi
 
 # =============================================================================
-# 6. Sync & VPN: Syncthing, Tailscale, Mullvad
+# 6. Sync & VPN: Syncthing, Nextcloud desktop, Tailscale, Mullvad
 # =============================================================================
-if yesno "Step 6: install Syncthing, Tailscale and Mullvad VPN?" y; then
+if yesno "Step 6: install Syncthing, Nextcloud desktop, Tailscale and Mullvad VPN?" y; then
   snap "pre-sync-vpn"
 
   info "Installing Syncthing"
@@ -354,6 +362,11 @@ if yesno "Step 6: install Syncthing, Tailscale and Mullvad VPN?" y; then
   systemctl --user enable syncthing.service 2>/dev/null \
     && ok "Syncthing enabled as a user service (http://127.0.0.1:8384 after login)" \
     || warn "Enable it after logging in to Plasma: systemctl --user enable --now syncthing"
+
+  info "Installing Nextcloud desktop client (+ Dolphin integration)"
+  apt_install_norec nextcloud-desktop dolphin-nextcloud
+  dpkg -s nextcloud-desktop &>/dev/null \
+    && ok "Nextcloud installed; launch it once to add your server (it autostarts after that)"
 
   info "Installing Tailscale"
   if have tailscale; then
@@ -516,7 +529,8 @@ if yesno "Step 9: install Flatpak and apps?" y; then
     io.github.giantpinkrobots.flatsweep     # leftover cleaner
     com.microsoft.Edge
     com.ticktick.TickTick
-    net.cozic.joplin_desktop
+    com.notesnook.Notesnook                 # notes (replaces Joplin)
+    io.github.diegopvlk.Cine                # mpv-based video player
     org.fkoehler.KTailctl                   # Tailscale GUI for KDE
     org.gnome.Calculator
     org.kde.kamoso                          # webcam
@@ -532,9 +546,9 @@ if yesno "Step 9: install Flatpak and apps?" y; then
 fi
 
 # =============================================================================
-# 10. Vendor apps: Brave Origin, RealVNC Viewer
+# 10. Vendor apps: Brave Origin, Claude Desktop
 # =============================================================================
-if yesno "Step 10: install Brave Origin and RealVNC Viewer?" y; then
+if yesno "Step 10: install Brave Origin and Claude Desktop?" y; then
   snap "pre-vendor-apps"
   info "Installing Brave Origin (official Brave installer)"
   if dpkg -s brave-origin &>/dev/null; then
@@ -545,22 +559,32 @@ if yesno "Step 10: install Brave Origin and RealVNC Viewer?" y; then
     warn "Brave Origin install failed. Retry: curl -fsS https://dl.brave.com/install.sh | FLAVOR=origin sh"
   fi
 
-  info "Installing RealVNC Viewer"
-  if dpkg -s realvnc-vnc-viewer &>/dev/null; then
-    ok "RealVNC Viewer already installed"
+  info "Installing Claude Desktop (Anthropic's apt repository)"
+  if dpkg -s claude-desktop &>/dev/null; then
+    ok "Claude Desktop already installed"
   else
-    shopt -s nullglob
-    VNC_DEBS=("$HOME"/Downloads/VNC-Viewer-*-Linux-x64.deb "$HOME"/VNC-Viewer-*-Linux-x64.deb)
-    shopt -u nullglob
-    if ((${#VNC_DEBS[@]})); then
-      VNC_DEB=$(printf '%s\n' "${VNC_DEBS[@]}" | sort -V | tail -n1)
-      retry "${APT[@]}" install "$VNC_DEB"
-      ok "RealVNC Viewer installed from $(basename "$VNC_DEB")"
+    CLAUDE_KEY=/usr/share/keyrings/claude-desktop-archive-keyring.asc
+    CLAUDE_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
+    retry sudo curl -fsSLo "$CLAUDE_KEY" https://downloads.claude.ai/claude-desktop/key.asc
+    if gpg --show-keys --with-colons "$CLAUDE_KEY" 2>/dev/null | grep -q "^fpr:.*$CLAUDE_FPR"; then
+      echo "deb [arch=amd64,arm64 signed-by=$CLAUDE_KEY] https://downloads.claude.ai/claude-desktop/apt/stable stable main" \
+        | sudo tee /etc/apt/sources.list.d/claude-desktop.list >/dev/null
+      retry sudo apt-get update
+      # No recommends: they'd pull gnome-keyring, which fights KDE Wallet over
+      # the sign-in. Cowork's VM needs (qemu-system-x86, ovmf, virtiofsd) are
+      # listed explicitly; step 7 installs them too.
+      apt_install_norec claude-desktop qemu-system-x86 ovmf virtiofsd
     else
-      warn "No VNC-Viewer-*-Linux-x64.deb in ~/Downloads. Get the DEB x64 from"
-      warn "  https://www.realvnc.com/en/connect/download/viewer/linux/"
-      warn "then: sudo apt install ~/Downloads/VNC-Viewer-*-Linux-x64.deb"
+      warn "Claude signing key fingerprint didn't match $CLAUDE_FPR; skipping."
+      sudo rm -f "$CLAUDE_KEY"
     fi
+  fi
+  if dpkg -s claude-desktop &>/dev/null; then
+    # Cowork also needs /dev/vhost-vsock (kvm group is added in step 7)
+    echo vhost_vsock | sudo tee /etc/modules-load.d/vhost_vsock.conf >/dev/null
+    sudo modprobe vhost_vsock 2>/dev/null || true
+    sudo usermod -aG kvm "$USER"
+    ok "Claude Desktop installed (updates come with apt upgrade)"
   fi
 fi
 
@@ -597,6 +621,11 @@ if yesno "Step 12: set up the UFW firewall?" y; then
   sudo ufw allow 1714:1764/tcp comment 'KDE Connect'
   sudo ufw allow 1714:1764/udp comment 'KDE Connect'
   ok "KDE Connect ports 1714-1764 open"
+
+  if dpkg -s krdp &>/dev/null; then
+    sudo ufw allow 3389/tcp comment 'KRdp (Remote Desktop)'
+    ok "KRdp port 3389/tcp open"
+  fi
 
   if have syncthing; then
     sudo ufw allow 22000/tcp comment 'Syncthing'
@@ -643,6 +672,9 @@ have virsh    && chk "libvirtd active"                     systemctl is-active l
 dpkg -s sddm &>/dev/null && chk "KDE Wallet unlocks at login (pam_kwallet5)" grep -q pam_kwallet5 /etc/pam.d/sddm
 [[ -f $HOME/.config/autostart/ssh-add.desktop ]] && chk "No custom ssh-agent.service shadowing Debian's" test ! -e "$HOME/.config/systemd/user/ssh-agent.service"
 have ufw      && chk "UFW active"                          bash -c "sudo ufw status | grep -q 'Status: active'"
+have ufw      && chk "UFW allows KDE Connect (1714-1764)"  bash -c "sudo ufw status | grep -q '1714:1764'"
+dpkg -s krdp &>/dev/null && have ufw && chk "UFW allows KRdp (3389/tcp)" bash -c "sudo ufw status | grep -q '3389/tcp'"
+dpkg -s claude-desktop &>/dev/null && chk "vhost_vsock loads at boot (Cowork)" test -s /etc/modules-load.d/vhost_vsock.conf
 ((FAILS)) && warn "$FAILS check(s) failed; see above and $LOG" || ok "All checks passed"
 
 # Lean Hyper-V block that fixed the Win11 boot loop on the other PC
@@ -692,6 +724,18 @@ Next steps:
                  sudo tailscale set --operator=$USER   (KTailctl without root)
   * Mullvad:     mullvad account login <account-number>
   * Syncthing:   http://127.0.0.1:8384  (systemctl --user enable --now syncthing if not running)
+  * Nextcloud:   open "Nextcloud Desktop" once to add your server; sync status
+                 then shows as overlay icons in Dolphin.
+  * Claude:      launch "Claude" from the menu and sign in. The sign-in is kept
+                 in KDE Wallet (don't install gnome-keyring alongside it).
+                 Cowork needs the kvm group, so log out/in (or reboot) first.
+  * Remote:      System Settings -> Remote Desktop: add a user + password, turn
+                 on "Enable RDP server" and "Autostart". Connect from any RDP
+                 client to <host>:3389 (UFW allows it; over Tailscale too).
+                 KRdp shares the logged-in Plasma session, so someone has to
+                 be logged in (it can't start a session after a reboot).
+  * KDE Connect: pair your phone from System Settings -> KDE Connect
+                 (UFW already allows 1714-1764 TCP/UDP).
   * Win11 VM:    virt-manager -> UEFI with Secure Boot, TPM 2.0 (CRB), VirtIO disk
                  in /var/lib/libvirt/images, add both NVIDIA PCI functions,
                  then apply ~/win11-hyperv-block.xml. Pin vCPUs to P-cores

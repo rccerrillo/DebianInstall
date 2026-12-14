@@ -18,6 +18,7 @@
 #    6. Sync & VPN: Syncthing, Nextcloud desktop, Tailscale, Mullvad
 #    7. Virtualization: QEMU/KVM/libvirt, OVMF, swtpm, SMB, hugepages
 #    8. GPU passthrough: NVIDIA card -> vfio-pci (auto-detected; defaults to No on laptops)
+#   8b. NVIDIA driver for hybrid laptops (PRIME offload, RTD3 power-off; replaces nouveau)
 #    9. Flatpak + Flathub + apps
 #   10. Brave Origin + Claude Desktop
 #   11. Backup tools
@@ -543,6 +544,91 @@ EOF
 fi
 
 # =============================================================================
+# 8b. NVIDIA driver for hybrid laptops (Intel display + NVIDIA offload)
+# =============================================================================
+# On laptops nouveau can't reliably wake a powered-off Turing dGPU, so
+# shutdown hangs for minutes in kwin_wayland/user@ (nouveau rpm_resume).
+# Debian's NVIDIA driver powers the card down (RTD3) and wakes it cleanly.
+# Skipped when the card is reserved for a VM (vfio.conf from step 8).
+NV_PRESENT=0
+lspci -d 10de::0300 2>/dev/null | grep -q . && NV_PRESENT=1
+lspci -d 10de::0302 2>/dev/null | grep -q . && NV_PRESENT=1
+if ((NV_PRESENT)) && [[ ! -f /etc/modprobe.d/vfio.conf ]] \
+   && yesno "Step 8b: install the NVIDIA driver (PRIME offload, dGPU powers off when idle)?" "$( ((IS_LAPTOP)) && echo y || echo n)"; then
+  snap "pre-nvidia"
+  info "Installing the NVIDIA driver (DKMS build for each kernel; takes a few minutes)"
+  # headers so DKMS can build for every installed kernel; GSP firmware for Turing+
+  apt_install linux-headers-amd64 nvidia-kernel-dkms nvidia-driver firmware-nvidia-gsp \
+              nvidia-suspend-common switcheroo-control
+
+  info "Configuring power management and modesetting"
+  # Debian names the modules nvidia-current*, upstream nvidia*; options for
+  # both so it works whichever the package uses.
+  sudo tee /etc/modprobe.d/nvidia-laptop.conf >/dev/null <<'EOF'
+# Written by the post-install script (step 8b)
+# Fine-grained runtime power management (RTD3): dGPU powers off when idle (Turing needs 0x02)
+options nvidia         NVreg_DynamicPowerManagement=0x02 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp
+options nvidia-current NVreg_DynamicPowerManagement=0x02 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp
+options nvidia-drm         modeset=1 fbdev=1
+options nvidia-current-drm modeset=1 fbdev=1
+EOF
+  sudo tee /etc/modprobe.d/blacklist-nouveau.conf >/dev/null <<'EOF'
+# NVIDIA's driver owns the dGPU; nouveau hung shutdown on this hardware
+blacklist nouveau
+options nouveau modeset=0
+EOF
+  # Let the PCI core runtime-suspend the dGPU (VGA/3D + its audio function)
+  sudo tee /etc/udev/rules.d/80-nvidia-pm.rules >/dev/null <<'EOF'
+ACTION=="bind",   SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="bind",   SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="bind",   SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x040300", TEST=="power/control", ATTR{power/control}="auto"
+ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="on"
+EOF
+  for svc in nvidia-suspend nvidia-hibernate nvidia-resume; do
+    systemctl list-unit-files "$svc.service" &>/dev/null && sudo systemctl enable "$svc.service" 2>/dev/null || true
+  done
+  sudo systemctl enable switcheroo-control.service 2>/dev/null || true
+
+  # prime-run: start one app on the NVIDIA GPU (KDE also offers
+  # right-click -> "Run using Dedicated Graphics Card" via switcheroo-control)
+  sudo tee /usr/local/bin/prime-run >/dev/null <<'EOF'
+#!/bin/sh
+export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only
+exec "$@"
+EOF
+  sudo chmod 755 /usr/local/bin/prime-run
+
+  rebuild_initramfs
+
+  # Did DKMS build the module for the running kernel?
+  if dkms status 2>/dev/null | grep -E "nvidia.*$(uname -r).*installed" >/dev/null; then
+    ok "NVIDIA module built for $(uname -r)"
+  else
+    warn "DKMS didn't report an NVIDIA module for $(uname -r). Check: dkms status"
+    warn "Until it builds, the dGPU stays unused (nouveau is blacklisted), so shutdown won't hang."
+  fi
+
+  # Secure Boot: DKMS signs the module with /var/lib/dkms/mok.key; the
+  # matching certificate must be enrolled once in shim's MOK list.
+  MOK_PUB=/var/lib/dkms/mok.pub
+  if have mokutil && mokutil --sb-state 2>/dev/null | grep -qi enabled; then
+    if [[ ! -f $MOK_PUB ]]; then
+      warn "No $MOK_PUB yet; after DKMS creates it, run: sudo mokutil --import $MOK_PUB"
+    elif mokutil --test-key "$MOK_PUB" 2>/dev/null | grep -qi 'already enrolled'; then
+      ok "DKMS signing key already enrolled for Secure Boot"
+    else
+      warn "Secure Boot is on: enroll the DKMS signing key so the NVIDIA module can load."
+      warn "Pick a one-time password now; you'll type it ONCE in the blue MOK screen at next boot."
+      sudo mokutil --import "$MOK_PUB" || warn "mokutil failed; rerun: sudo mokutil --import $MOK_PUB"
+      warn "NEXT BOOT: blue 'Perform MOK management' screen -> Enroll MOK -> Continue -> Yes"
+      warn "           -> type that password -> Reboot. (Miss it and NVIDIA just won't load.)"
+    fi
+  fi
+  ok "NVIDIA driver configured (active after reboot)"
+fi
+
+# =============================================================================
 # 9. Flatpak apps
 # =============================================================================
 if yesno "Step 9: install Flatpak and apps?" y; then
@@ -700,6 +786,7 @@ have virsh    && chk "libvirtd active"                     systemctl is-active l
 [[ -f /etc/modprobe.d/vfio.conf ]] && chk "vfio.conf present" test -s /etc/modprobe.d/vfio.conf
 dpkg -s sddm &>/dev/null && chk "KDE Wallet unlocks at login (pam_kwallet5)" grep -q pam_kwallet5 /etc/pam.d/sddm
 [[ -f $HOME/.config/autostart/ssh-add.desktop ]] && chk "No custom ssh-agent.service shadowing Debian's" test ! -e "$HOME/.config/systemd/user/ssh-agent.service"
+[[ -f /etc/modprobe.d/nvidia-laptop.conf ]] && chk "NVIDIA driver loaded (not nouveau)" bash -c "lsmod | grep -q '^nvidia' && ! lsmod | grep -q '^nouveau'"
 have ufw      && chk "UFW active"                          bash -c "sudo ufw status | grep -q 'Status: active'"
 have ufw      && chk "UFW allows KDE Connect (1714-1764)"  bash -c "sudo ufw status | grep -q '1714:1764'"
 dpkg -s krdp &>/dev/null && have ufw && chk "UFW allows KRdp (3389/tcp)" bash -c "sudo ufw status | grep -q '3389/tcp'"
@@ -763,6 +850,11 @@ Next steps:
                  client to <host>:3389 (UFW allows it; over Tailscale too).
                  KRdp shares the logged-in Plasma session, so someone has to
                  be logged in (it can't start a session after a reboot).
+  * NVIDIA:      (laptops, step 8b) if a blue MOK screen appears on the first
+                 reboot: Enroll MOK -> Continue -> Yes -> password -> Reboot.
+                 Run an app on the NVIDIA GPU: prime-run <app>, or right-click
+                 it in the menu -> "Run using Dedicated Graphics Card".
+                 Check: nvidia-smi ; cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status
   * KDE Connect: pair your phone from System Settings -> KDE Connect
                  (UFW already allows 1714-1764 TCP/UDP).
   * Win11 VM:    virt-manager -> UEFI with Secure Boot, TPM 2.0 (CRB), VirtIO disk

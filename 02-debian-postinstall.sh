@@ -18,7 +18,7 @@
 #    5. Network tools + Remmina
 #    6. Sync & VPN: Syncthing, Nextcloud desktop, Tailscale, Mullvad
 #    7. Virtualization: QEMU/KVM/libvirt, OVMF, swtpm, SMB, hugepages
-#    8. GPU passthrough: NVIDIA card -> vfio-pci (auto-detected)
+#    8. GPU passthrough: NVIDIA card -> vfio-pci (auto-detected; defaults to No on laptops)
 #    9. Flatpak + Flathub + apps
 #   10. Brave Origin + Claude Desktop
 #   11. Backup tools
@@ -540,7 +540,25 @@ fi
 # =============================================================================
 # 8. GPU passthrough: NVIDIA -> vfio-pci
 # =============================================================================
-if yesno "Step 8: bind the NVIDIA card to vfio-pci for passthrough?" y; then
+# Laptops (hybrid Intel + NVIDIA, e.g. Precision 5540) power the dGPU off
+# when idle. Bound to vfio-pci with no VM using it, it drops to D3cold and
+# never wakes ("vfio-pci ...: not ready 65535ms after resume; giving up"),
+# which hangs shutdown and reboot. So on a laptop this step defaults to No,
+# and if you bind anyway the card is kept out of D3 (disable_idle_d3=1).
+IS_LAPTOP=0
+case $(cat /sys/class/dmi/id/chassis_type 2>/dev/null) in
+  8|9|10|11|14|30|31|32) IS_LAPTOP=1 ;;   # portable/laptop/notebook/tablet/convertible
+esac
+compgen -G '/sys/class/power_supply/BAT*' >/dev/null && IS_LAPTOP=1
+STEP8_DEFAULT=y
+if ((IS_LAPTOP)); then
+  STEP8_DEFAULT=n
+  warn "This looks like a laptop ($(cat /sys/class/dmi/id/product_name 2>/dev/null || echo unknown))."
+  warn "Binding a laptop's NVIDIA GPU to vfio-pci can hang shutdown/reboot; skipping is recommended."
+  [[ -f /etc/modprobe.d/vfio.conf ]] \
+    && warn "/etc/modprobe.d/vfio.conf already exists; remove it + rebuild the initramfs if you don't pass the GPU through."
+fi
+if yesno "Step 8: bind the NVIDIA card to vfio-pci for passthrough?" "$STEP8_DEFAULT"; then
   info "Detecting NVIDIA devices"
   mapfile -t NV_LINES < <(lspci -Dnn -d 10de: || true)
   if ((${#NV_LINES[@]} == 0)); then
@@ -568,7 +586,7 @@ if yesno "Step 8: bind the NVIDIA card to vfio-pci for passthrough?" y; then
       done
     fi
 
-    if yesno "  Bind these IDs to vfio-pci: $NV_IDS ?" y; then
+    if yesno "  Bind these IDs to vfio-pci: $NV_IDS ?" "$STEP8_DEFAULT"; then
       snap "pre-vfio"
       sudo tee /etc/modprobe.d/vfio.conf >/dev/null <<EOF
 # T1000 (and its audio function) reserved for the Win11 VM
@@ -577,6 +595,11 @@ softdep nouveau pre: vfio-pci
 softdep nvidia pre: vfio-pci
 softdep snd_hda_intel pre: vfio-pci
 EOF
+      if ((IS_LAPTOP)); then
+        # Keep the dGPU in D0 so it can't get stuck in D3cold (costs battery/heat)
+        echo 'options vfio-pci disable_idle_d3=1' | sudo tee -a /etc/modprobe.d/vfio.conf >/dev/null
+        warn "Laptop: added disable_idle_d3=1 (GPU stays powered; expect more battery drain)."
+      fi
       for m in vfio vfio_iommu_type1 vfio_pci; do
         grep -qx "$m" /etc/initramfs-tools/modules || echo "$m" | sudo tee -a /etc/initramfs-tools/modules >/dev/null
       done

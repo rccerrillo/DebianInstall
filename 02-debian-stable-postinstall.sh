@@ -12,7 +12,7 @@
 #
 #    1. System update
 #    2. Snapper + grub-btrfs (snapshots in the GRUB menu) + Btrfs Assistant GUI
-#    3. Minimal KDE Plasma (+ optional extras)
+#    3. Minimal KDE Plasma + Plasma add-ons (+ optional extras)
 #    4. Core utilities + printing
 #    5. Network tools + Remmina
 #    6. Sync & VPN: Syncthing, Nextcloud desktop, Tailscale, Mullvad
@@ -231,6 +231,12 @@ if yesno "Step 3: install minimal KDE Plasma?" y; then
     plasma-discover-backend-flatpak                # Flathub apps in Discover
     krdp                                           # RDP server: System Settings -> Remote Desktop (port 3389, opened in step 12)
     openssl                                        # krdp generates its TLS certificate with it
+    plasma-widgets-addons                          # extra widgets (weather, notes, color picker, ...)
+    plasma-wallpapers-addons                       # picture-of-the-day, haenau, hunyango, ...
+    plasma-runners-addons                          # extra KRunner plugins (units, dictionary, ...)
+    plasma-calendar-addons                         # holidays/astronomical events in the clock
+    plasma-dataengines-addons                      # data sources some add-on widgets need
+    kwin-addons                                    # extra KWin effects and scripts
   )
   apt_install_norec "${KDE_PKGS[@]}"
   sudo systemctl enable sddm.service

@@ -13,7 +13,8 @@
 #    1. System update
 #    2. Snapper + grub-btrfs (snapshots in the GRUB menu) + Btrfs Assistant GUI
 #    3. Minimal KDE Plasma + Plasma add-ons (+ optional extras)
-#   3a. Windows 11 look: Win11OS-dark theme, Win11 icons, Kvantum Manager
+#   3a. Windows 11 look: Win11OS-dark theme, Win11 icons, Kvantum Manager,
+#       + optional Start menu (Menu 11 Next Level)
 #   3b. Intel graphics firmware (+ optional: turn GuC back on)
 #    4. Core utilities + printing
 #    5. Network tools + Remmina
@@ -376,14 +377,16 @@ EOF
 fi
 
 # =============================================================================
-# 3a. Windows 11 look (Win11OS-dark global theme, Win11 icons, Kvantum)
+# 3a. Windows 11 look (Win11OS-dark global theme, Win11 icons, Kvantum, Start menu)
 # =============================================================================
-# Both repos are pinned to the commits these fixes were tested against.
+# The repos are pinned to the commits these fixes were tested against.
 # To update: change the hashes (git ls-remote <url> HEAD).
 WIN11_THEME_REPO=https://github.com/yeyushengfan258/Win11OS-kde
 WIN11_THEME_COMMIT=9f021c3e71da7baf59a0614ab858d53b1e455fd5
 WIN11_ICONS_REPO=https://github.com/yeyushengfan258/Win11-icon-theme
 WIN11_ICONS_COMMIT=a5b460a407da143b32f19a503d7fcebb3edf2371
+WIN11_MENU_REPO=https://github.com/dane-berryman/menu-11-next-level
+WIN11_MENU_COMMIT=9f68d00301b159c06ff3513336e1ed9b218b41a4
 
 fetch_commit() {   # fetch_commit URL COMMIT DIR
   git init -q "$3" \
@@ -439,6 +442,24 @@ EOF
 rm -f "$HOME"/.cache/plasma_theme_*.kcache "$HOME"/.cache/plasma-svgelements* "$HOME"/.cache/ksvg-elements*
 plasma-apply-lookandfeel -a com.github.yeyushengfan258.Win11OS-dark \
   && rm -f "$HOME/.config/autostart/win11os-theme.desktop"
+
+# Start menu: swap the stock launcher for Menu 11 in place, so it keeps its
+# spot on the panel. Plasma must be stopped while its panel config is edited.
+rc="$HOME/.config/plasma-org.kde.plasma.desktop-appletsrc"
+flag="$HOME/.local/share/win11os-theme/swap-launcher"
+if [ -e "$flag" ] && [ -d "$HOME/.local/share/plasma/plasmoids/menu.11.next.level" ]; then
+  n=0
+  until grep -qs '^plugin=org\.kde\.plasma\.kickoff$' "$rc" || [ "$n" -ge 60 ]; do
+    sleep 1; n=$((n+1))
+  done
+  if [ "$n" -lt 60 ] && systemctl --user is-active --quiet plasma-plasmashell.service; then
+    systemctl --user stop plasma-plasmashell.service
+    cp "$rc" "$rc.before-menu11"
+    sed -i 's/^plugin=org\.kde\.plasma\.kickoff$/plugin=menu.11.next.level/' "$rc"
+    systemctl --user start plasma-plasmashell.service
+  fi
+  rm -f "$flag"
+fi
 EOF
   cat > "$HOME/.config/autostart/win11os-theme.desktop" <<EOF
 [Desktop Entry]
@@ -450,12 +471,42 @@ X-KDE-autostart-phase=2
 EOF
 }
 
+install_win11_menu() {
+  local tmp=$1 dest="$HOME/.local/share/plasma/plasmoids/menu.11.next.level"
+  # QML modules it imports (KDE is installed without recommends), plus
+  # iproute2/python3 for its system information panel
+  apt_install_norec qml6-module-org-kde-plasma-plasma5support \
+                    qml6-module-org-kde-kitemmodels qml6-module-org-kde-draganddrop \
+                    qml6-module-org-kde-kquickcontrolsaddons qml6-module-org-kde-iconthemes \
+                    iproute2 python3 || return 1
+  fetch_commit "$WIN11_MENU_REPO" "$WIN11_MENU_COMMIT" "$tmp/menu" || return 1
+
+  # It runs nvidia-smi every 5s while open, even with "Show GPU usage" off,
+  # which would wake a powered-down NVIDIA GPU (step 8b). Turn that off.
+  sed -i "s/if shutil.which('nvidia-smi'):/if False:  # nvidia-smi would wake the dGPU/" \
+    "$tmp/menu/contents/ui/code/system_info.py" || return 1
+  sed -i '/name="showGpuUsage"/s/true/false/' "$tmp/menu/contents/config/main.xml" || return 1
+  grep -q 'if False:  # nvidia-smi' "$tmp/menu/contents/ui/code/system_info.py" || return 1
+
+  # A plain QML widget: installing it is just copying it into place
+  rm -rf "$dest"; mkdir -p "$dest"
+  cp -r "$tmp/menu/metadata.json" "$tmp/menu/contents" "$dest/" || return 1
+  touch "$HOME/.local/share/win11os-theme/swap-launcher"   # apply-once.sh does the swap
+}
+
 if yesno "Step 3a: install the Windows 11 look (Win11OS-dark theme, icons, Kvantum Manager)?" y; then
   snap "pre-win11-theme"
   info "Installing the Win11OS-dark theme, Win11 icons and Kvantum Manager"
   WIN11_TMP=$(mktemp -d)
   if install_win11_theme "$WIN11_TMP"; then
     ok "Win11OS-dark installed; it's applied at your next Plasma login"
+    if yesno "  Also use the Windows 11-style Start menu (Menu 11 Next Level)?" y; then
+      if install_win11_menu "$WIN11_TMP"; then
+        ok "Start menu installed; it replaces the stock launcher at your next Plasma login"
+      else
+        warn "Start menu install didn't finish; you keep the stock launcher."
+      fi
+    fi
   else
     warn "Theme install didn't finish; Plasma keeps its default look. Re-run this step later."
   fi
@@ -1026,6 +1077,9 @@ Next steps:
                  log out and back in once so every app picks it up. Change the
                  app style in Kvantum Manager. Back to stock:
                    plasma-apply-lookandfeel -a org.kde.breezedark.desktop
+  * Start menu:  (step 3a) the panel restarts once at the first login while Menu
+                 11 Next Level takes the launcher's place. To switch launchers,
+                 right-click it -> Show Alternatives.
   * KDE Wallet: let the first app create the wallet named 'kdewallet', type
     Blowfish (not GPG), password = your LOGIN password. It then opens
     automatically at every login. (Doesn't work with autologin; if you

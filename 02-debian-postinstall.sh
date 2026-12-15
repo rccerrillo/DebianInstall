@@ -13,6 +13,7 @@
 #    1. System update
 #    2. Snapper + grub-btrfs (snapshots in the GRUB menu) + Btrfs Assistant GUI
 #    3. Minimal KDE Plasma + Plasma add-ons (+ optional extras)
+#   3a. Windows 11 look: Win11OS-dark theme, Win11 icons, Kvantum Manager
 #   3b. Intel graphics firmware (+ optional: turn GuC back on)
 #    4. Core utilities + printing
 #    5. Network tools + Remmina
@@ -38,6 +39,7 @@ set -euo pipefail
 
 LOG="$HOME/debian-postinstall.log"
 SNAPPER_CFG=root
+WIN11_LNF="$HOME/.local/share/plasma/look-and-feel/com.github.yeyushengfan258.Win11OS-dark"
 
 # -----------------------------------------------------------------------------
 # Helpers
@@ -267,6 +269,8 @@ if yesno "Step 3: install minimal KDE Plasma?" y; then
     konsole dolphin                                # terminal, file manager
     systemsettings kscreen powerdevil              # settings, displays, power
     power-profiles-daemon                          # Power Save / Balanced / Performance modes
+    upower                                         # battery info; without it Plasma hides the On AC/On Battery settings
+    kinfocenter                                    # Info Center (the battery applet's Energy Information page)
     kde-config-screenlocker kscreenlocker-dev      # Screen Locking page in System Settings
     xdg-desktop-portal-kde polkit-kde-agent-1      # file pickers, admin prompts
     breeze fonts-noto-core                         # theme, fonts
@@ -369,6 +373,93 @@ EOF
     apt_install_norec "${KDE_EXTRAS[@]}"
     ok "KDE extras installed"
   fi
+fi
+
+# =============================================================================
+# 3a. Windows 11 look (Win11OS-dark global theme, Win11 icons, Kvantum)
+# =============================================================================
+# Both repos are pinned to the commits these fixes were tested against.
+# To update: change the hashes (git ls-remote <url> HEAD).
+WIN11_THEME_REPO=https://github.com/yeyushengfan258/Win11OS-kde
+WIN11_THEME_COMMIT=9f021c3e71da7baf59a0614ab858d53b1e455fd5
+WIN11_ICONS_REPO=https://github.com/yeyushengfan258/Win11-icon-theme
+WIN11_ICONS_COMMIT=a5b460a407da143b32f19a503d7fcebb3edf2371
+
+fetch_commit() {   # fetch_commit URL COMMIT DIR
+  git init -q "$3" \
+    && retry git -C "$3" fetch -q --depth 1 "$1" "$2" \
+    && git -C "$3" checkout -q FETCH_HEAD
+}
+
+install_win11_theme() {
+  local tmp=$1 kvconf="$HOME/.config/Kvantum/kvantum.kvconfig"
+  local once="$HOME/.local/share/win11os-theme/apply-once.sh"
+
+  # Kvantum Manager is part of qt-style-kvantum. kwin-style-aurorae draws the
+  # theme's title bars (split out of KWin in newer Plasma).
+  apt_install_norec qt-style-kvantum qt-style-kvantum-themes kwin-style-aurorae \
+                    gtk-update-icon-cache python3 || return 1
+
+  # The theme's own installers; as a normal user they only write to $HOME
+  fetch_commit "$WIN11_THEME_REPO" "$WIN11_THEME_COMMIT" "$tmp/theme" || return 1
+  fetch_commit "$WIN11_ICONS_REPO" "$WIN11_ICONS_COMMIT" "$tmp/icons" || return 1
+  bash "$tmp/theme/install.sh" || return 1
+  bash "$tmp/icons/install.sh" || return 1
+
+  # Fix 1: the tooltips carry a leftover light stylesheet that overrides the
+  # dark one (light text on a light bubble). Drop it.
+  python3 - "$HOME/.local/share/plasma/desktoptheme/Win11OS-dark" <<'EOF' || return 1
+import gzip, re, sys
+from pathlib import Path
+for name in ("widgets/tooltip.svgz", "solid/widgets/tooltip.svgz"):
+    f = Path(sys.argv[1]) / name
+    svg = gzip.decompress(f.read_bytes()).decode()
+    svg = re.sub(r'<style\b(?![^>]*current-color-scheme)[^>]*>.*?</style>', '', svg, flags=re.S)
+    f.write_bytes(gzip.compress(svg.encode()))
+EOF
+  # Fix 2: dark icons, a cursor theme that exists, and window buttons left
+  # where Plasma has them (the theme would move them to the left side).
+  sed -i -e 's/^Theme=Win11$/Theme=Win11-dark/' \
+         -e 's/^cursorTheme=.*/cursorTheme=breeze_cursors/' \
+         -e '/^ButtonsOn\(Left\|Right\)=/d' "$WIN11_LNF/contents/defaults" || return 1
+
+  # Same as picking Win11OS-dark in Kvantum Manager
+  mkdir -p "$(dirname "$kvconf")"
+  if grep -qs '^theme=' "$kvconf"; then
+    sed -i 's/^theme=.*/theme=Win11OS-dark/' "$kvconf"
+  else
+    printf '[General]\ntheme=Win11OS-dark\n' > "$kvconf"
+  fi
+
+  # A global theme can only be applied inside a Plasma session, so do it once
+  # at the next login. The autostart entry removes itself when that works.
+  mkdir -p "$(dirname "$once")" "$HOME/.config/autostart"
+  cat > "$once" <<'EOF'
+#!/bin/sh
+rm -f "$HOME"/.cache/plasma_theme_*.kcache "$HOME"/.cache/plasma-svgelements* "$HOME"/.cache/ksvg-elements*
+plasma-apply-lookandfeel -a com.github.yeyushengfan258.Win11OS-dark \
+  && rm -f "$HOME/.config/autostart/win11os-theme.desktop"
+EOF
+  cat > "$HOME/.config/autostart/win11os-theme.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Apply the Win11OS-dark theme (once)
+Exec=sh "$once"
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2
+EOF
+}
+
+if yesno "Step 3a: install the Windows 11 look (Win11OS-dark theme, icons, Kvantum Manager)?" y; then
+  snap "pre-win11-theme"
+  info "Installing the Win11OS-dark theme, Win11 icons and Kvantum Manager"
+  WIN11_TMP=$(mktemp -d)
+  if install_win11_theme "$WIN11_TMP"; then
+    ok "Win11OS-dark installed; it's applied at your next Plasma login"
+  else
+    warn "Theme install didn't finish; Plasma keeps its default look. Re-run this step later."
+  fi
+  rm -rf "$WIN11_TMP"
 fi
 
 # =============================================================================
@@ -894,6 +985,9 @@ have ufw      && chk "UFW active"                          bash -c "sudo ufw sta
 have ufw      && chk "UFW allows KDE Connect (1714-1764)"  bash -c "sudo ufw status | grep -q '1714:1764'"
 dpkg -s krdp &>/dev/null && have ufw && chk "UFW allows KRdp (3389/tcp)" bash -c "sudo ufw status | grep -q '3389/tcp'"
 dpkg -s claude-desktop &>/dev/null && chk "vhost_vsock loads at boot (Cowork)" test -s /etc/modules-load.d/vhost_vsock.conf
+compgen -G '/sys/class/power_supply/BAT*' >/dev/null && chk "UPower sees the battery" bash -c "upower -e | grep -q battery"
+[[ -d $WIN11_LNF ]] && chk "Kvantum Manager installed"    have kvantummanager
+[[ -d $WIN11_LNF ]] && chk "Win11OS-dark theme + icons"    test -d "$HOME/.local/share/icons/Win11-dark" -a -f "$HOME/.config/Kvantum/Win11OS-dark/Win11OS-dark.kvconfig"
 ((FAILS)) && warn "$FAILS check(s) failed; see above and $LOG" || ok "All checks passed"
 
 # Lean Hyper-V block that fixed the Win11 boot loop on the other PC
@@ -928,6 +1022,10 @@ Next steps:
     and that the firmware loaded:  sudo dmesg | grep -iE 'dmc|guc'
     If boot hangs at a white dash: GRUB -> snapshots -> "pre-intel-firmware",
     then restore it with Btrfs Assistant.
+  * Theme:       (step 3a) Win11OS-dark is applied at your first Plasma login;
+                 log out and back in once so every app picks it up. Change the
+                 app style in Kvantum Manager. Back to stock:
+                   plasma-apply-lookandfeel -a org.kde.breezedark.desktop
   * KDE Wallet: let the first app create the wallet named 'kdewallet', type
     Blowfish (not GPG), password = your LOGIN password. It then opens
     automatically at every login. (Doesn't work with autologin; if you

@@ -220,6 +220,8 @@ if yesno "Step 3: install minimal KDE Plasma?" y; then
     konsole dolphin                                # terminal, file manager
     systemsettings kscreen powerdevil              # settings, displays, power
     power-profiles-daemon                          # Power Save / Balanced / Performance modes
+    upower                                         # battery info; without it Plasma hides the On AC/On Battery settings
+    kinfocenter                                    # Info Center (the battery applet's Energy Information page)
     kde-config-screenlocker kscreenlocker-dev      # Screen Locking page in System Settings
     xdg-desktop-portal-kde polkit-kde-agent-1      # file pickers, admin prompts
     breeze fonts-noto-core                         # theme, fonts
@@ -791,6 +793,7 @@ have ufw      && chk "UFW active"                          bash -c "sudo ufw sta
 have ufw      && chk "UFW allows KDE Connect (1714-1764)"  bash -c "sudo ufw status | grep -q '1714:1764'"
 dpkg -s krdp &>/dev/null && have ufw && chk "UFW allows KRdp (3389/tcp)" bash -c "sudo ufw status | grep -q '3389/tcp'"
 dpkg -s claude-desktop &>/dev/null && chk "vhost_vsock loads at boot (Cowork)" test -s /etc/modules-load.d/vhost_vsock.conf
+compgen -G '/sys/class/power_supply/BAT*' >/dev/null && chk "UPower sees the battery" bash -c "upower -e | grep -q battery"
 ((FAILS)) && warn "$FAILS check(s) failed; see above and $LOG" || ok "All checks passed"
 
 # Lean Hyper-V block that fixed the Win11 boot loop on the other PC

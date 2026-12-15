@@ -261,7 +261,7 @@ if yesno "Step 3: install minimal KDE Plasma?" y; then
   info "Installing minimal KDE Plasma (no recommends)"
   KDE_PKGS=(
     plasma-desktop plasma-workspace kwin-wayland   # shell, panel, compositor
-    sddm sddm-theme-breeze                         # login screen
+    plasma-login-manager                           # login screen (Plasma's own; replaces SDDM)
     plasma-nm                                      # network applet
     plasma-pa pipewire-audio wireplumber           # sound + volume applet
     konsole dolphin                                # terminal, file manager
@@ -272,7 +272,7 @@ if yesno "Step 3: install minimal KDE Plasma?" y; then
     breeze fonts-noto-core                         # theme, fonts
     libgl1-mesa-dri libegl-mesa0 libglx-mesa0      # Mesa OpenGL/EGL (userspace only)
     mesa-vulkan-drivers
-    kwalletmanager libpam-kwallet5                 # wallet unlocks at SDDM login (no Brave prompts)
+    kwalletmanager libpam-kwallet5                 # wallet unlocks at login (no Brave prompts)
     ksshaskpass openssh-client                     # SSH key passphrase from KDE Wallet
     kdeconnect                                     # phone integration (ports opened in step 12)
     plasma-discover packagekit                     # software center
@@ -287,20 +287,43 @@ if yesno "Step 3: install minimal KDE Plasma?" y; then
     kwin-addons                                    # extra KWin effects and scripts
   )
   apt_install_norec "${KDE_PKGS[@]}"
-  sudo systemctl enable sddm.service
-  sudo systemctl set-default graphical.target
-  ok "Plasma installed; SDDM starts on next boot"
+  # Plasma Login Manager (Plasma 6.6+, testing/sid only). Find its unit and
+  # PAM file on the system rather than assuming the packaged names.
+  PLM_UNIT=$(systemctl list-unit-files --type=service --no-legend 2>/dev/null \
+             | awk '{print $1}' | grep -E '^plasma-?login(-manager)?\.service$' | head -n1)
+  if [[ -n $PLM_UNIT ]]; then
+    # SDDM pulled in by something else? Make sure it doesn't also start.
+    dpkg -s sddm &>/dev/null && sudo systemctl disable sddm.service 2>/dev/null || true
+    sudo systemctl enable -f "$PLM_UNIT"     # -f takes over display-manager.service
+    # Debian DM units check this file; point it at the login manager
+    PLM_BIN=$(systemctl show -p ExecStart --value "$PLM_UNIT" 2>/dev/null \
+              | grep -oE 'path=[^ ;]+' | head -n1 | cut -d= -f2)
+    [[ -n $PLM_BIN ]] && echo "$PLM_BIN" | sudo tee /etc/X11/default-display-manager >/dev/null
+    sudo systemctl set-default graphical.target
+    ok "Plasma installed; Plasma Login Manager ($PLM_UNIT) starts on next boot"
+  else
+    warn "No Plasma Login Manager service found; falling back to SDDM"
+    apt_install_norec sddm sddm-theme-breeze
+    sudo systemctl enable -f sddm.service
+    sudo systemctl set-default graphical.target
+  fi
 
   # KDE Wallet auto-unlock: pam_kwallet5 opens 'kdewallet' with your login
-  # password at SDDM, so Brave and other apps don't prompt for it.
-  if grep -q 'pam_kwallet5' /etc/pam.d/sddm 2>/dev/null; then
-    ok "pam_kwallet5 is in SDDM's PAM stack (wallet unlocks at login)"
-  elif [[ -f /etc/pam.d/sddm ]]; then
-    warn "Adding pam_kwallet5 to /etc/pam.d/sddm"
-    sudo sed -i '/^@include common-auth/a -auth   optional        pam_kwallet5.so' /etc/pam.d/sddm
-    sudo sed -i '/^@include common-session/a -session optional        pam_kwallet5.so auto_start' /etc/pam.d/sddm
-    grep -q 'pam_kwallet5' /etc/pam.d/sddm && ok "pam_kwallet5 added to SDDM" \
-      || warn "Couldn't add pam_kwallet5; check /etc/pam.d/sddm"
+  # password, so Brave and other apps don't prompt for it.
+  DM_PAM=""
+  for f in /etc/pam.d/plasmalogin /etc/pam.d/plasma-login /etc/pam.d/plasma-login-manager /etc/pam.d/sddm; do
+    [[ -f $f ]] && { DM_PAM=$f; break; }
+  done
+  if [[ -z $DM_PAM ]]; then
+    warn "No login-manager PAM file found; KDE Wallet won't auto-unlock at login"
+  elif grep -q 'pam_kwallet5' "$DM_PAM"; then
+    ok "pam_kwallet5 is in $DM_PAM (wallet unlocks at login)"
+  else
+    warn "Adding pam_kwallet5 to $DM_PAM"
+    sudo sed -i '/^@include common-auth/a -auth   optional        pam_kwallet5.so' "$DM_PAM"
+    sudo sed -i '/^@include common-session/a -session optional        pam_kwallet5.so auto_start' "$DM_PAM"
+    grep -q 'pam_kwallet5' "$DM_PAM" && ok "pam_kwallet5 added to $DM_PAM" \
+      || warn "Couldn't add pam_kwallet5; check $DM_PAM"
   fi
 
   # SSH agent + KDE Wallet. Debian's openssh-client already provides a
@@ -340,7 +363,6 @@ EOF
       bluedevil                # Bluetooth
       ark kate                 # archives, text editor
       plasma-systemmonitor
-      kde-config-sddm          # login-screen settings page
       plasma-firewall          # Firewall page in System Settings (manages UFW)
       print-manager            # Printers page in System Settings
     )
@@ -862,10 +884,10 @@ dpkg -s firmware-intel-graphics &>/dev/null && chk "firmware-intel-graphics in i
 chk "Intel GPU not wedged"               bash -c "! sudo dmesg | grep -qi 'declaring it wedged'"
 have snapper  && chk "Snapper config '$SNAPPER_CFG'"       sudo snapper -c "$SNAPPER_CFG" get-config
 have snapper  && chk "grub-btrfsd running"                 systemctl is-active grub-btrfsd
-dpkg -s sddm &>/dev/null && chk "SDDM enabled"             systemctl is-enabled sddm
+chk "Login manager enabled"              bash -c "systemctl is-enabled display-manager.service >/dev/null && systemctl show -p Id --value display-manager.service | grep -qE 'plasma|sddm'"
 have virsh    && chk "libvirtd active"                     systemctl is-active libvirtd
 [[ -f /etc/modprobe.d/vfio.conf ]] && chk "vfio.conf present" test -s /etc/modprobe.d/vfio.conf
-dpkg -s sddm &>/dev/null && chk "KDE Wallet unlocks at login (pam_kwallet5)" grep -q pam_kwallet5 /etc/pam.d/sddm
+chk "KDE Wallet unlocks at login (pam_kwallet5)" bash -c "grep -qs pam_kwallet5 /etc/pam.d/plasmalogin /etc/pam.d/plasma-login /etc/pam.d/plasma-login-manager /etc/pam.d/sddm"
 [[ -f $HOME/.config/autostart/ssh-add.desktop ]] && chk "No custom ssh-agent.service shadowing Debian's" test ! -e "$HOME/.config/systemd/user/ssh-agent.service"
 [[ -f /etc/modprobe.d/nvidia-laptop.conf ]] && chk "NVIDIA driver loaded (not nouveau)" bash -c "lsmod | grep -q '^nvidia' && ! lsmod | grep -q '^nouveau'"
 have ufw      && chk "UFW active"                          bash -c "sudo ufw status | grep -q 'Status: active'"
@@ -908,12 +930,12 @@ Next steps:
     then restore it with Btrfs Assistant.
   * KDE Wallet: let the first app create the wallet named 'kdewallet', type
     Blowfish (not GPG), password = your LOGIN password. It then opens
-    automatically at every SDDM login. (Doesn't work with autologin; if you
+    automatically at every login. (Doesn't work with autologin; if you
     change your login password, change the wallet's in KWallet Manager too.)
   * SSH keys: if you have one (~/.ssh/id_ed25519), the first Plasma login
     asks for its passphrase. Tick "Remember password"; after that the key
     loads silently every login. Check with: ssh-add -l
-  * Reboot: SDDM starts, group changes (libvirt, kvm, lpadmin) take effect,
+  * Reboot: the Plasma login screen starts, group changes (libvirt, kvm, lpadmin) take effect,
     hugepages and vfio-pci binding apply.
   * After reboot:
       lspci -nnk -d 10de:        -> "Kernel driver in use: vfio-pci"

@@ -822,6 +822,15 @@ ACTION=="bind",   SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x0403
 ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000", TEST=="power/control", ATTR{power/control}="on"
 ACTION=="unbind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030200", TEST=="power/control", ATTR{power/control}="on"
 EOF
+  # Dell Precision 5540 / XPS 15 7590 (same board): the dGPU doesn't come back
+  # from D3cold ("not ready 65535ms after resume; giving up"), hanging shutdown
+  # and resume under any driver. Keep it out of D3cold; it still idles in D3hot.
+  if grep -qiE 'Precision 5540|XPS 15 7590' /sys/class/dmi/id/product_name 2>/dev/null; then
+    echo 'ACTION=="add|bind", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030[02]00", ATTR{d3cold_allowed}="0"' \
+      | sudo tee /etc/udev/rules.d/81-nvidia-no-d3cold.rules >/dev/null
+    ok "$(cat /sys/class/dmi/id/product_name): dGPU kept out of D3cold (avoids shutdown/resume hang)"
+  fi
+
   for svc in nvidia-suspend nvidia-hibernate nvidia-resume; do
     systemctl list-unit-files "$svc.service" &>/dev/null && sudo systemctl enable "$svc.service" 2>/dev/null || true
   done
@@ -1031,6 +1040,7 @@ have virsh    && chk "libvirtd active"                     systemctl is-active l
 [[ -f /etc/modprobe.d/vfio.conf ]] && chk "vfio.conf present" test -s /etc/modprobe.d/vfio.conf
 chk "KDE Wallet unlocks at login (pam_kwallet5)" bash -c "grep -qs pam_kwallet5 /etc/pam.d/plasmalogin /etc/pam.d/plasma-login /etc/pam.d/plasma-login-manager /etc/pam.d/sddm"
 [[ -f $HOME/.config/autostart/ssh-add.desktop ]] && chk "No custom ssh-agent.service shadowing Debian's" test ! -e "$HOME/.config/systemd/user/ssh-agent.service"
+[[ -f /etc/udev/rules.d/81-nvidia-no-d3cold.rules ]] && chk "NVIDIA dGPU kept out of D3cold" bash -c "grep -qx 0 /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed"
 [[ -f /etc/modprobe.d/nvidia-laptop.conf ]] && chk "NVIDIA driver loaded (not nouveau)" bash -c "lsmod | grep -q '^nvidia' && ! lsmod | grep -q '^nouveau'"
 have ufw      && chk "UFW active"                          bash -c "sudo ufw status | grep -q 'Status: active'"
 have ufw      && chk "UFW allows KDE Connect (1714-1764)"  bash -c "sudo ufw status | grep -q '1714:1764'"

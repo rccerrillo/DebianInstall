@@ -275,6 +275,8 @@ if yesno "Step 3: install minimal KDE Plasma?" y; then
     kwalletmanager libpam-kwallet5                 # wallet unlocks at SDDM login (no Brave prompts)
     ksshaskpass openssh-client                     # SSH key passphrase from KDE Wallet
     kdeconnect                                     # phone integration (ports opened in step 12)
+    partitionmanager                               # KDE Partition Manager
+    isoimagewriter                                 # KDE ISO Image Writer (bootable USB sticks)
     plasma-discover packagekit                     # software center
     plasma-discover-backend-flatpak                # Flathub apps in Discover
     krdp                                           # RDP server: System Settings -> Remote Desktop (port 3389, opened in step 12)

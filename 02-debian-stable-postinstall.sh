@@ -5,6 +5,12 @@
 # 01-debian-stable-install.sh. Ported from kubuntu-postinstall.sh, plus the
 # Debian/btrfs pieces (Snapper, grub-btrfs, minimal KDE, VFIO).
 #
+# Also works after debian-sb-install.sh (shim + systemd-boot + signed UKIs,
+# TPM2 auto-unlock), detected from /etc/debian-sb.conf: there the GRUB and
+# keyfile parts are skipped, kernel options go in /etc/kernel/cmdline, and
+# the UKIs are rebuilt and signed with 'uki-rebuild'. Rollback there:
+# snapper list, then sudo snap-rollback <N> (no GRUB snapshot menu).
+#
 # Run as your NORMAL USER from the TTY after first boot, once you're online
 # (nmcli / nmtui). It asks yes/no before each step and takes a Snapper snapshot
 # before every step that changes the system, so any step can be rolled back
@@ -103,9 +109,22 @@ snap() {
   fi
 }
 
-# Any change to the initramfs must keep the LUKS keyfile in it, or the next
-# boot asks for the passphrase twice (or not at all if something is off).
+# Boot setup:  grub   = 01-debian-*install.sh (GRUB, keyfile in the initramfs)
+#              sdboot = debian-sb-install.sh  (shim + systemd-boot, signed UKIs, TPM2)
+if [[ -f /etc/debian-sb.conf ]]; then
+  BOOT_MODE=sdboot; CMDLINE_FILE=/etc/kernel/cmdline
+else
+  BOOT_MODE=grub;   CMDLINE_FILE=/etc/default/grub
+fi
+
+# Any change to the initramfs must keep the LUKS keyfile in it (grub), or be
+# rebuilt into a signed UKI (sdboot), or the next boot goes wrong.
 rebuild_initramfs() {
+  if [[ $BOOT_MODE == sdboot ]]; then
+    if sudo uki-rebuild; then ok "UKIs rebuilt and signed"
+    else warn "uki-rebuild reported a problem; fix it before rebooting (sudo uki-rebuild)."; fi
+    return 0
+  fi
   sudo update-initramfs -u -k all
   local img bad=0
   for img in /boot/initrd.img-*; do
@@ -116,6 +135,23 @@ rebuild_initramfs() {
     fi
   done
   ((bad == 0)) || warn "Check /etc/crypttab and /etc/cryptsetup-initramfs/conf-hook before rebooting!"
+}
+
+# kernel_opt add|remove OPTION: edit the kernel command line for this boot setup
+kernel_opt() {
+  local action=$1 opt=$2
+  if [[ $action == add ]]; then
+    grep -q -- "$opt" "$CMDLINE_FILE" && return 0
+    if [[ $BOOT_MODE == sdboot ]]; then
+      sudo sed -i "s|\$| $opt|" "$CMDLINE_FILE"
+    else
+      sudo sed -i -E "s|^(GRUB_CMDLINE_LINUX_DEFAULT=\")|\1$opt |" "$CMDLINE_FILE"
+    fi
+  else
+    grep -q -- "$opt" "$CMDLINE_FILE" || return 0
+    sudo sed -i -E "s| ?${opt//./\\.}||" "$CMDLINE_FILE"
+  fi
+  if [[ $BOOT_MODE == sdboot ]]; then rebuild_initramfs; else sudo update-grub; fi
 }
 
 if [[ $EUID -eq 0 ]]; then
@@ -151,7 +187,9 @@ fi
 # =============================================================================
 # 2. Snapper + grub-btrfs
 # =============================================================================
-if yesno "Step 2: set up Snapper and grub-btrfs (snapshots in the GRUB menu)?" y; then
+STEP2_Q="Step 2: set up Snapper and grub-btrfs (snapshots in the GRUB menu)?"
+[[ $BOOT_MODE == sdboot ]] && STEP2_Q="Step 2: set up Snapper (systemd-boot: roll back with snap-rollback)?"
+if yesno "$STEP2_Q" y; then
   info "Installing Snapper and Btrfs Assistant"
   apt_install snapper btrfs-progs btrfs-assistant   # btrfs-assistant: Qt GUI for Snapper/subvolumes
 
@@ -183,28 +221,34 @@ if yesno "Step 2: set up Snapper and grub-btrfs (snapshots in the GRUB menu)?" y
     warn "No Snapper apt hook found in /etc/apt/apt.conf.d/"
   fi
 
-  info "Installing grub-btrfs"
-  if dpkg -s grub-btrfs &>/dev/null || [[ -x /etc/grub.d/41_snapshots-btrfs ]]; then
-    ok "grub-btrfs already installed"
-  elif apt-cache show grub-btrfs &>/dev/null; then
-    apt_install grub-btrfs
-  else
-    warn "grub-btrfs isn't in Debian's repos; installing from upstream"
-    if [[ ! -d /opt/grub-btrfs ]]; then
-      retry sudo git clone --depth 1 https://github.com/Antynea/grub-btrfs.git /opt/grub-btrfs
+  if [[ $BOOT_MODE == grub ]]; then
+    info "Installing grub-btrfs"
+    if dpkg -s grub-btrfs &>/dev/null || [[ -x /etc/grub.d/41_snapshots-btrfs ]]; then
+      ok "grub-btrfs already installed"
+    elif apt-cache show grub-btrfs &>/dev/null; then
+      apt_install grub-btrfs
     else
-      sudo git -C /opt/grub-btrfs pull --ff-only || true
+      warn "grub-btrfs isn't in Debian's repos; installing from upstream"
+      if [[ ! -d /opt/grub-btrfs ]]; then
+        retry sudo git clone --depth 1 https://github.com/Antynea/grub-btrfs.git /opt/grub-btrfs
+      else
+        sudo git -C /opt/grub-btrfs pull --ff-only || true
+      fi
+      sudo make -C /opt/grub-btrfs install
     fi
-    sudo make -C /opt/grub-btrfs install
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now grub-btrfsd.service \
+      && ok "grub-btrfsd watching /.snapshots" \
+      || warn "Couldn't start grub-btrfsd; check: systemctl status grub-btrfsd"
   fi
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now grub-btrfsd.service \
-    && ok "grub-btrfsd watching /.snapshots" \
-    || warn "Couldn't start grub-btrfsd; check: systemctl status grub-btrfsd"
 
   sudo snapper -c "$SNAPPER_CFG" create -c number --userdata important=yes -d "baseline (post-install start)"
-  sudo update-grub
-  ok "Snapper + grub-btrfs ready"
+  if [[ $BOOT_MODE == grub ]]; then
+    sudo update-grub
+    ok "Snapper + grub-btrfs ready"
+  else
+    ok "Snapper ready. Roll back with: snapper list  then  sudo snap-rollback <N>"
+  fi
 fi
 
 # =============================================================================
@@ -537,9 +581,15 @@ EOF
         echo 'options vfio-pci disable_idle_d3=1' | sudo tee -a /etc/modprobe.d/vfio.conf >/dev/null
         warn "Laptop: added disable_idle_d3=1 (GPU stays powered; expect more battery drain)."
       fi
-      for m in vfio vfio_iommu_type1 vfio_pci; do
-        grep -qx "$m" /etc/initramfs-tools/modules || echo "$m" | sudo tee -a /etc/initramfs-tools/modules >/dev/null
-      done
+      if [[ $BOOT_MODE == sdboot ]]; then
+        # dracut: load vfio early so it claims the card before nouveau/nvidia
+        echo 'force_drivers+=" vfio vfio_iommu_type1 vfio_pci "' \
+          | sudo tee /etc/dracut.conf.d/20-vfio.conf >/dev/null
+      else
+        for m in vfio vfio_iommu_type1 vfio_pci; do
+          grep -qx "$m" /etc/initramfs-tools/modules || echo "$m" | sudo tee -a /etc/initramfs-tools/modules >/dev/null
+        done
+      fi
       rebuild_initramfs
       ok "vfio-pci binding set; after reboot check: lspci -nnk -d 10de:"
     fi
@@ -611,6 +661,12 @@ exec "$@"
 EOF
   sudo chmod 755 /usr/local/bin/prime-run
 
+  # The SB installer's boot-safe fallback isn't needed once the driver owns the dGPU
+  if grep -q 'nouveau.runpm=0' "$CMDLINE_FILE"; then
+    sudo sed -i -E 's/ ?nouveau\.runpm=0//' "$CMDLINE_FILE"
+    [[ $BOOT_MODE == grub ]] && sudo update-grub
+    ok "Removed nouveau.runpm=0 from the kernel command line"
+  fi
   rebuild_initramfs
 
   # Did DKMS build the module for the running kernel?
@@ -806,11 +862,17 @@ info "Final checks"
 FAILS=0
 chk() { local d=$1; shift; if "$@" &>/dev/null; then ok "$d"; else warn "FAIL: $d"; FAILS=$((FAILS+1)); fi; }
 chk "Root is the @ subvolume"            bash -c "findmnt -no SOURCE / | grep -q '\[/@\]'"
-chk "Keyfile in current initramfs"       bash -c "sudo lsinitramfs /boot/initrd.img-\$(uname -r) | grep -qE 'cryptroot/keyfiles/.+\\.key'"
-dpkg -s firmware-intel-graphics &>/dev/null && chk "firmware-intel-graphics in initramfs" bash -c "sudo lsinitramfs /boot/initrd.img-\$(uname -r) | grep -q 'i915/.*dmc'"
+if [[ $BOOT_MODE == sdboot ]]; then
+  chk "Secure Boot enabled"                bash -c "mokutil --sb-state | grep -qi 'SecureBoot enabled'"
+  chk "Every UKI signed with the MOK key"  sudo bash -c 'source /etc/debian-sb.conf; shopt -s nullglob; u=(/boot/efi/EFI/Linux/*.efi); ((${#u[@]})) || exit 1; for f in "${u[@]}"; do sbverify --cert "$MOK_DIR/mok.pem" "$f" || exit 1; done'
+  chk "TPM2 key slot enrolled (auto-unlock)" sudo bash -c 'source /etc/debian-sb.conf; systemd-cryptenroll "/dev/disk/by-uuid/$LUKS_UUID" | grep -q tpm2'
+else
+  chk "Keyfile in current initramfs"       bash -c "sudo lsinitramfs /boot/initrd.img-\$(uname -r) | grep -qE 'cryptroot/keyfiles/.+\\.key'"
+  dpkg -s firmware-intel-graphics &>/dev/null && chk "firmware-intel-graphics in initramfs" bash -c "sudo lsinitramfs /boot/initrd.img-\$(uname -r) | grep -q 'i915/.*dmc'"
+fi
 chk "Intel GPU not wedged"               bash -c "! sudo dmesg | grep -qi 'declaring it wedged'"
 have snapper  && chk "Snapper config '$SNAPPER_CFG'"       sudo snapper -c "$SNAPPER_CFG" get-config
-have snapper  && chk "grub-btrfsd running"                 systemctl is-active grub-btrfsd
+[[ $BOOT_MODE == grub ]] && have snapper && chk "grub-btrfsd running" systemctl is-active grub-btrfsd
 dpkg -s sddm &>/dev/null && chk "SDDM enabled"             systemctl is-enabled sddm
 have virsh    && chk "libvirtd active"                     systemctl is-active libvirtd
 [[ -f /etc/modprobe.d/vfio.conf ]] && chk "vfio.conf present" test -s /etc/modprobe.d/vfio.conf
@@ -908,6 +970,15 @@ Next steps:
 Note: Mullvad and Tailscale can conflict over routing/DNS when both are
 connected. Mullvad's "Local network sharing" may be needed for VM <-> LAN.
 EOF
+if [[ $BOOT_MODE == sdboot ]]; then
+  cat <<'EOF'
+This machine boots systemd-boot + signed UKIs (debian-sb-install.sh), not GRUB:
+  * Snapshots:  no GRUB snapshot menu. Roll back with:
+                  snapper list   then   sudo snap-rollback <N>
+  * Kernel options: edit /etc/kernel/cmdline, then: sudo uki-rebuild
+  * Auto-unlock stopped (firmware/dbx update)? Type the passphrase, then: sudo tpm-enroll
+EOF
+fi
 if yesno "Reboot now?" y; then
   sudo systemctl reboot
 fi

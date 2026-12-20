@@ -25,6 +25,7 @@
 #    9. Flatpak + Flathub + apps
 #   10. Brave Origin + Claude Desktop
 #   11. Backup tools
+#   11b. Bash setup: Oh My Bash, ble.sh, Atuin, fzf, zoxide, eza, bat (bash-setup.sh)
 #   12. UFW firewall (deny in / allow out + KDE Connect, KRdp, Syncthing, Tailscale, libvirt)
 #   13. apt-listbugs
 #
@@ -970,6 +971,24 @@ if yesno "Step 11: install backup tools?" y; then
 fi
 
 # =============================================================================
+# 11b. Bash setup: Oh My Bash, ble.sh, Atuin, fzf, zoxide, eza, bat
+# =============================================================================
+if yesno "Step 11b: set up bash (Oh My Bash, ble.sh, Atuin, fzf, zoxide, eza, bat)?" y; then
+  # Use the copy next to this script if there is one, else get it from the repo
+  BASH_SETUP="$(dirname "$(readlink -f "$0")")/bash-setup.sh"
+  if [[ ! -f $BASH_SETUP ]]; then
+    BASH_SETUP="$HOME/bash-setup.sh"
+    curl -fsSL --retry 3 -o "$BASH_SETUP" \
+      https://raw.githubusercontent.com/rccerrillo/DebianInstall/main/bash-setup.sh || rm -f "$BASH_SETUP"
+  fi
+  if [[ -f $BASH_SETUP ]] && bash "$BASH_SETUP"; then
+    ok "Bash set up"
+  else
+    warn "Bash setup didn't finish. Retry later with bash-setup.sh from the DebianInstall repo."
+  fi
+fi
+
+# =============================================================================
 # 12. UFW firewall
 # =============================================================================
 if yesno "Step 12: set up the UFW firewall?" y; then
@@ -1090,6 +1109,9 @@ Next steps:
   * Start menu:  (step 3a) the panel restarts once at the first login while Menu
                  11 Next Level takes the launcher's place. To switch launchers,
                  right-click it -> Show Alternatives.
+  * Bash:        (step 11b) open a new Konsole window. Ctrl-R history search, Ctrl-T
+                 find files, Alt-C jump to a folder, Alt-S toggle sudo, z <dir>.
+                 Put your own aliases in ~/.bashrc.local.
   * KDE Wallet: let the first app create the wallet named 'kdewallet', type
     Blowfish (not GPG), password = your LOGIN password. It then opens
     automatically at every login. (Doesn't work with autologin; if you

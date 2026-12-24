@@ -29,6 +29,7 @@
 #   10. Brave Origin + Claude Desktop
 #   11. Backup tools
 #   11b. Bash setup: Oh My Bash, ble.sh, Atuin, fzf, zoxide, eza, bat (bash-setup.sh)
+#   11c. Hibernation: RAM-sized swapfile + resume (hibernate-setup.sh)
 #   12. UFW firewall (deny in / allow out + KDE Connect, KRdp, Syncthing, Tailscale, libvirt)
 #
 # Intel graphics firmware is installed by the installer; Mesa goes in with KDE
@@ -808,6 +809,27 @@ if yesno "Step 11b: set up bash (Oh My Bash, ble.sh, Atuin, fzf, zoxide, eza, ba
     ok "Bash set up"
   else
     warn "Bash setup didn't finish. Retry later with bash-setup.sh from the DebianInstall repo."
+  fi
+fi
+
+# =============================================================================
+# 11c. Hibernation: RAM-sized swapfile next to zram + resume setup
+# =============================================================================
+# zram can't hold a hibernation image, so Plasma won't offer Hibernate until a
+# disk swapfile exists. hibernate-setup.sh adds one (sized to RAM, which also
+# covers a running VM) and the resume settings. With Secure Boot on, Debian's
+# kernel lockdown blocks hibernation; the script detects that and says so.
+if yesno "Step 11c: set up hibernation (RAM-sized swapfile + resume)?" "$( ((IS_LAPTOP)) && echo y || echo n)"; then
+  HIB_SETUP="$(dirname "$(readlink -f "$0")")/hibernate-setup.sh"
+  if [[ ! -f $HIB_SETUP ]]; then
+    HIB_SETUP="$HOME/hibernate-setup.sh"
+    curl -fsSL --retry 3 -o "$HIB_SETUP" \
+      https://raw.githubusercontent.com/rccerrillo/DebianInstall/main/hibernate-setup.sh || rm -f "$HIB_SETUP"
+  fi
+  if [[ -f $HIB_SETUP ]] && bash "$HIB_SETUP"; then
+    ok "Hibernation step done"
+  else
+    warn "Hibernation setup didn't finish. Retry later with hibernate-setup.sh from the DebianInstall repo."
   fi
 fi
 
